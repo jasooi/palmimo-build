@@ -6,7 +6,10 @@ import logging
 import math
 import re
 import time
+from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from threading import Lock
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -18,6 +21,8 @@ LOGGER = logging.getLogger("palmimo_jsl.vision")
 
 MAX_FRAMES = 16
 MIN_FRAMES = 4
+CUE_HISTORY_SECONDS = 1.0
+CUE_SAMPLE_INTERVAL = 0.25
 RESPONSES_URL = "https://api.openai.com/v1/responses"
 CHECK_VALUES = ("present", "absent", "unclear")
 ACTIVITY_VALUES = ("gesture", "no_gesture", "unclear")
@@ -40,6 +45,13 @@ out a candidate when even one essential feature is visibly different. If no
 usable attempt is visible, mark checks unclear. Do not infer movement from
 its ending pose alone. Keep checks for each candidate tied to one coherent
 sign, and don't combine features across separate gestures.
+
+Look for the clearest part of the attempt, including a pose already held at
+the start. Rest frames before or after it are normal. Face detail images are
+enlarged views at the same timestamps as the full frames. For 考える a held
+point at either temple is sufficient. For 眠い look for a stroke or rub around
+the eye, and for 悲しい a downward trace from beneath the eye. A stationary
+point at the temple does not show either of those movements.
 
 Allow mirrored views and natural variation in height, timing, and hand
 position. Use handshape, location, and movement as evidence. Do not classify
@@ -66,10 +78,16 @@ class AttemptRecorder:
         self._lock = Lock()
         self._window: tuple[float, float] | None = None
         self._samples: dict[int, Frame] = {}
+        self._during_cue = False
+        self._cue_samples = deque(maxlen=4)
         camera.add_consumer(self._collect)
 
     def _collect(self, image, timestamp):
         with self._lock:
+            if self._during_cue:
+                if not self._cue_samples or timestamp - self._cue_samples[-1].seconds >= CUE_SAMPLE_INTERVAL:
+                    self._cue_samples.append(Frame(timestamp, image))
+                return
             if self._window is None:
                 return
             start, seconds = self._window
@@ -78,19 +96,29 @@ class AttemptRecorder:
                 slot = int(elapsed * MAX_FRAMES / seconds)
                 self._samples.setdefault(slot, Frame(elapsed, image))
 
-    def capture(self, seconds: float) -> list[Frame]:
-        """Keep only frames that arrive in this window, in timestamp order."""
-        with self._lock:
-            start = time.monotonic()
-            self._window = (start, seconds)
+    def capture(self, seconds: float, *, cue=None, wait=None) -> list[Frame]:
+        """Include the tail of the audible cue and the entire response window."""
         try:
-            time.sleep(max(0.0, start + seconds - time.monotonic()))
+            if cue is not None:
+                with self._lock:
+                    self._during_cue = True
+                cue()
+            with self._lock:
+                start = time.monotonic()
+                self._during_cue = False
+                lead_in = [Frame(f.seconds - start, f.image) for f in self._cue_samples
+                           if 0 <= start - f.seconds <= CUE_HISTORY_SECONDS]
+                self._window = (start, seconds)
+            wait_for_window = wait if wait is not None else time.sleep
+            wait_for_window(max(0.0, start + seconds - time.monotonic()))
         finally:
             with self._lock:
+                self._during_cue = False
+                self._cue_samples.clear()
                 self._window = None
                 samples = self._samples
                 self._samples = {}
-        return [samples[slot] for slot in sorted(samples)]
+        return lead_in + [samples[slot] for slot in sorted(samples)]
 
 
 def read_video(path) -> list[Frame]:
@@ -145,6 +173,45 @@ def image_inputs(label: str, frames: list[Frame]) -> list[dict[str, str]]:
             {"type": "input_image", "image_url": f"data:image/jpeg;base64,{encoded}", "detail": "high"},
         ])
     return content
+
+
+@lru_cache(maxsize=1)
+def face_detector():
+    import cv2
+
+    data = getattr(cv2, "data", None)
+    if data is not None:
+        cascade = Path(data.haarcascades) / "haarcascade_frontalface_default.xml"
+        if cascade.is_file():
+            detector = cv2.CascadeClassifier(str(cascade))
+            if not detector.empty():
+                return detector
+    LOGGER.info("OpenCV face cascade unavailable; using full frames")
+    return None
+
+
+def face_details(frames):
+    """Use native-resolution crops around a single face, with room for both temples."""
+    import cv2
+
+    detector = face_detector()
+    if detector is None:
+        return []
+    details = []
+    for i in range(4):
+        frame = frames[round(i * (len(frames) - 1) / 3)]
+        image = frame.image
+        height, width = image.shape[:2]
+        scale = min(1.0, 480 / max(width, height))
+        small = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        faces = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
+        if len(faces) == 1:
+            x, y, w, h = (v / scale for v in faces[0])
+            left, right = max(0, int(x - w * 0.7)), min(width, round(x + w * 1.7))
+            top, bottom = max(0, int(y - h * 0.4)), min(height, round(y + h * 1.35))
+            details.append(Frame(frame.seconds, image[top:bottom, left:right]))
+    return details
 
 
 def http_error_summary(error: HTTPError) -> str:
@@ -270,10 +337,17 @@ def assess(
     if len(frames) < MIN_FRAMES:
         LOGGER.warning("Only %d frames captured. At least %d are needed for assessment", len(frames), MIN_FRAMES)
         return Assessment("unclear")
-    LOGGER.info("Preparing %d attempt frames and %d reference frames", len(frames), len(reference))
+    LOGGER.info("Preparing %d attempt frames (%.2fs to %.2fs) and %d reference frames",
+                len(frames), frames[0].seconds, frames[-1].seconds, len(reference))
     content = image_inputs("Instructor reference", reference) if reference else []
     content.extend(image_inputs("Learner attempt", frames))
+    if candidates.keys() & {"考える", "悲しい", "眠い"}:
+        details = face_details(frames)
+        LOGGER.info("Added %d timestamped face detail views to %d full frames", len(details), len(frames))
+        if details:
+            content.extend(image_inputs("Same learner frame, face detail", details))
     activity, checks = request_checks(content, candidates=candidates, api_key=api_key, model=model)
+    LOGGER.info("Observed activity: %s", activity)
     if activity == "no_gesture":
         return Assessment("waiting", checks)
     if activity == "unclear":

@@ -1,7 +1,7 @@
 schema = 1
 name = "jsl-omedetou"
 description = "レッスンカードの6つの手話を練習します。合図の後、顔と手がカメラに入るように手話を見せてください。"
-command = ["python", "-u", "-X", "faulthandler", "main.py", "--lesson", "{lesson}", "--seconds", "{capture_seconds}"]
+command = ["python", "-u", "-X", "faulthandler", "main.py", "--continuous", "--lesson", "{lesson}", "--seconds", "{capture_seconds}"]
 devices = ["camera", "audio", "motor_display"]
 
 [params.lesson]
@@ -12,7 +12,7 @@ description = "練習する手話を選んでください。auto は6つの手�
 
 [params.capture_seconds]
 type = "float"
-default = 3.0
+default = 4.0
 min = 2.0
 max = 6.0
 description = "合図の後に撮影する秒数"

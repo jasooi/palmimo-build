@@ -1,6 +1,6 @@
 # Palmimo 手話レッスン
 
-Palmimo waits for one attempt and responds with a face, a motion, and speech.
+Palmimo watches for a gesture and responds with a face, a motion, and speech.
 For example, after recognizing 「うれしい」 it might say “Happy できたね！”,
 show HAPPY, and perform a dance. It says the sign's name in English, then
 chooses 「できたね！」, 「やったね！」, or 「すごいね！」 at random.
@@ -26,6 +26,45 @@ sets the face and runs the corresponding motion. The neck looks return to
 center afterward. The [Palmimo API reference](https://docs.palmimo.dev/reference/api-reference/)
 describes the motion calls and neck controls.
 
+## Practise with a laptop webcam
+
+For example, choose free practice, press Space, and point at your temple.
+The laptop uses the same capture window, grader, and feedback phrases as the
+robot. The preview shows the verdict. The terminal prints the Japanese reply,
+the per-sign checks, and the expression and motion Palmimo would perform.
+
+From the repository folder, set up the laptop environment once:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install 'opencv-python>=4,<5'
+```
+
+Then start the simulator:
+
+```sh
+.venv/bin/python main.py --webcam
+```
+
+The simulator reads `OPENAI_API_KEY` from your local environment or prompts
+for it privately in Terminal. Press Enter with the prompt empty for local
+preview only. A key attached in Palmimo Portal is separate from your laptop.
+
+1. Allow camera access when prompted. If Terminal shows a retry prompt, click
+   **Allow** in the macOS dialog, then press **Return** in Terminal. This retries
+   the camera in the same session. On macOS, camera permission for Terminal
+   or your IDE is under **System Settings → Privacy & Security → Camera**.
+2. Click the preview and press **Space**. After the countdown, sign with your
+   face, hands and chest in view. Each Space starts one attempt, and only
+   captured attempts are sent to OpenAI for grading. Feedback is displayed as text.
+3. After Terminal prints **Ready for the next attempt**, press **Space** or
+   **Return** to start a fresh countdown. Both keys work in the preview and in
+   the launching macOS Terminal. Each accepted press logs the attempt number.
+   Press **Q** to close the camera.
+
+Webcam mode defaults to `auto`. To practise a specific sign, add
+`--lesson '考える'`. To use another webcam, add `--camera-index 1`.
+
 ## Run on Palmimo
 
 1. Install the repository in Palmimo Portal. The app ID remains
@@ -38,8 +77,10 @@ describes the motion calls and neck controls.
 4. The app keeps watching until it has an attempt to grade. When a capture
    shows no gesture, it chooses 「次は何かな？」, 「見せて！」, or 「準備いい？」.
    Waiting prompts are at least 20 seconds apart and skip the last phrase.
-   Start the app again after graded feedback. The capture window defaults to
-   three seconds and can be adjusted in Portal.
+   After feedback, lower your hands and use the next countdown to try again.
+   Portal keeps the robot connected between attempts. Press **Stop** to finish
+   the session and let the SDK park and release the motors. The capture window
+   defaults to four seconds and can be adjusted in Portal.
 
 In `auto`, the grader compares the clip with all six forms. Palmimo names
 the sign and reacts only when one candidate clearly matches and the other
@@ -53,8 +94,13 @@ upload the archive in Portal.
 zip /tmp/jsl-omedetou.zip main.py lessons.py sign_recognition.py palmimo.toml pyproject.toml
 ```
 
-The app samples up to 16 timestamped frames per capture window. It sends the
-ordered images to OpenAI's Responses API, requests `store: false`, and keeps
+The app samples up to 16 timestamped frames per capture window and up to four
+from the last second of the countdown so it can see a gesture started on the
+cue. When grading face-level signs, it also checks four timestamps for a single
+face and includes a close-up when available. The grader can use a held index
+finger at either temple for 「考える」. For 「悲しい」 and 「眠い」 it looks for the
+downward trace or rubbing movement across frames. It sends the
+images to OpenAI's Responses API, requests `store: false`, and keeps
 live frames in memory. Use it with people who agree to have their images sent
 to OpenAI. The app uses the camera, speaker, face display, and motors.
 Palmimo uses the SDK's OpenAI speech engine for all spoken lines, including
@@ -63,6 +109,13 @@ to OpenAI. The SDK's current engine uses `gpt-4o-mini-tts`; OpenAI has
 announced a [January 6, 2027 shutdown for that endpoint's TTS models](https://developers.openai.com/api/docs/guides/text-to-speech).
 
 ## Troubleshooting
+
+For a missed sign, check the `Preparing ... attempt frames`, `face detail
+views`, and `Observed activity` lines alongside the per-sign checks. For
+example, zero close-ups means the grader saw only the wide camera view.
+Try 「考える」 in `auto` with your face and hands in frame and pause with
+your finger at your temple. Then try 「眠い」. After the downward reaction,
+look for `Completed return from look to neutral` and the next countdown.
 
 In Palmimo Portal, open the app's **Logs** and select the latest launch.
 Look for `Starting Palmimo JSL` and the process ID. For example, if
@@ -129,4 +182,5 @@ python3 -m unittest discover -s tests -v
 
 The tests simulate camera capture, OpenAI replies, and Palmimo reactions.
 Live recognition and motion still need to be tested on actual clips and
-hardware.
+hardware. Local live runs grade one attempt by default. Pass `--continuous`
+to use the same repeated practice as Portal.

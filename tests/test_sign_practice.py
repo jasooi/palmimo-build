@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 
 import main
 from lessons import AUTO, DEFAULT_LESSON, LESSONS
-from sign_recognition import Assessment, AttemptRecorder, Frame, assess, request_checks
+from sign_recognition import Assessment, AttemptRecorder, Frame, assess, face_details, request_checks
 
 CHECKS = tuple(LESSONS[DEFAULT_LESSON].checks)
 
@@ -21,7 +21,27 @@ def all_checks(sign, value):
     return dict.fromkeys(LESSONS[sign].checks, value)
 
 
+def empty_capture(seconds, *, cue, wait):
+    if cue is not None:
+        cue()
+    wait(seconds)
+    return []
+
+
 class CaptureTests(unittest.TestCase):
+    def test_sign_started_on_countdown_is_included_only_in_that_attempt(self):
+        camera = Mock()
+        recorder = AttemptRecorder(camera)
+        deliver = camera.add_consumer.call_args.args[0]
+        def cue():
+            for ts in (7.0, 9.0, 9.1, 9.5, 9.8):
+                deliver("countdown", ts)
+        with patch("sign_recognition.time.monotonic", side_effect=[10, 10, 20, 20]):
+            with patch("sign_recognition.time.sleep", side_effect=lambda _: deliver("sign", 10.5)):
+                frames = recorder.capture(3, cue=cue)
+                self.assertEqual(recorder.capture(3), [])
+        self.assertEqual([round(f.seconds, 1) for f in frames], [-1.0, -0.5, -0.2, 0.5])
+
     def test_capture_reuses_one_callback_and_ignores_frames_outside_each_window(self):
         class Camera:
             def add_consumer(self, callback):
@@ -51,6 +71,38 @@ class CaptureTests(unittest.TestCase):
 
 
 class AssessmentTests(unittest.TestCase):
+    @patch("sign_recognition.request_checks")
+    @patch("sign_recognition.image_inputs")
+    @patch("sign_recognition.face_details")
+    def test_thinking_uses_full_sequence_and_face_detail_without_guessing(self, crop, encode, request):
+        frames = [Frame(ts, f"wide {ts}") for ts in range(4)]
+        detail = [Frame(2, "temple detail")]
+        crop.return_value = detail
+        encode.side_effect = lambda label, sequence: [{"type": "input_text", "text": label}]
+        checks = {sign: all_checks(sign, "absent") for sign in LESSONS}
+        checks["眠い"] = all_checks("眠い", "unclear")
+        request.return_value = ("gesture", checks)
+        options = dict(api_key="test", model="test", reference=[], lesson=AUTO)
+        self.assertEqual(assess(frames, **options).verdict, "unclear")
+        encode.assert_has_calls([call("Learner attempt", frames), call("Same learner frame, face detail", detail)])
+        self.assertEqual([part["text"] for part in request.call_args.args[0]],
+                         ["Learner attempt", "Same learner frame, face detail"])
+        checks["考える"] = all_checks("考える", "present")
+        checks["眠い"]["eye_area_stroke_or_rub"] = "absent"
+        self.assertEqual(assess(frames, **options), Assessment("match", checks, "考える"))
+
+    def test_face_crops_keep_both_temples_and_skip_ambiguous_subjects(self):
+        image = MagicMock()
+        image.shape = (960, 1280, 3)
+        frames = [Frame(i, image) for i in range(4)]
+        detector = Mock()
+        face = (180, 75, 60, 75)
+        detector.detectMultiScale.side_effect = [[face], [], [face, face], [face]]
+        with patch.dict("sys.modules", cv2=Mock()), patch("sign_recognition.face_detector", return_value=detector):
+            details = face_details(frames)
+        self.assertEqual([f.seconds for f in details], [0, 3])
+        image.__getitem__.assert_called_with((slice(120, 470), slice(368, 752)))
+
     def test_incomplete_camera_attempt_returns_unclear_without_calling_model(self):
         with patch("sign_recognition.request_checks") as request:
             result = assess([Frame(0.0, None)], api_key="test", model="test", reference=[])
@@ -85,7 +137,8 @@ class AssessmentTests(unittest.TestCase):
                             Assessment(verdict, checks),
                         )
 
-    def test_auto_only_recognizes_one_supported_and_unambiguous_sign(self):
+    @patch("sign_recognition.face_details", return_value=[])
+    def test_auto_only_recognizes_one_supported_and_unambiguous_sign(self, _details):
         frames = [Frame(i / 2, None) for i in range(4)]
         for happy, sad, expected, sign in (
             ("present", "absent", "match", "うれしい"),
@@ -288,7 +341,7 @@ class AppTests(unittest.TestCase):
         )
         with patch.dict("sys.modules", {"palmimo_sdk": sdk}):
             with patch("main.AttemptRecorder") as recorder:
-                recorder.return_value.capture.return_value = []
+                recorder.return_value.capture.side_effect = empty_capture
                 with patch("main.choice", side_effect=lambda options: options[0]):
                     self.assertEqual(main.main(["--model", "test-model"]), 0)
         sdk.OpenAiEngine.assert_called_once_with(api_key_env="OPENAI_API_KEY")
@@ -302,7 +355,7 @@ class AppTests(unittest.TestCase):
         ])
         self.assertEqual(handle.join.call_count, 5)
         robot.wave_both.assert_called_once()
-        robot.run.assert_called_once_with(seconds=3.0)
+        self.assertEqual(robot.run.call_args_list, [call(seconds=4.0), call(seconds=3.0)])
         robot_context.__exit__.assert_called_once()
 
     def test_all_six_reactions_use_the_card_face_and_requested_motion(self):
@@ -328,7 +381,7 @@ class AppTests(unittest.TestCase):
                 if motion == "look":
                     look_poses.add(tuple(robot.look.call_args.kwargs.values()))
                     robot.look_center.assert_called_once()
-                    self.assertEqual(robot.run.call_count, 2)
+                    robot.assert_has_calls([call.run(seconds=1.2), call.look_center(), call.return_to_neutral()])
                 elif motion == "perform_dance":
                     robot.run.assert_not_called()
                 else:
@@ -348,6 +401,29 @@ class AppTests(unittest.TestCase):
                 robot.run.assert_not_called()
                 robot.perform_dance.assert_not_called()
 
+    def test_portal_session_retries_then_recognizes_and_recenters_before_next_capture(self):
+        robot = Mock()
+        robot.say.return_value.error = None
+        camera = Mock()
+        def open_robot(resources):
+            resources.callback(robot.disconnect)
+            return robot, camera
+        grader = Mock(side_effect=[Assessment("unclear"), Assessment("match", sign="考える"),
+                                   Assessment("match", sign="眠い"), KeyboardInterrupt()])
+        with patch("main.open_hardware", side_effect=open_robot) as hardware, patch("main.AttemptRecorder") as recorder:
+            recorder.return_value.capture.side_effect = empty_capture
+            with self.assertRaises(KeyboardInterrupt):
+                main.practise(4, grader, AUTO, continuous=True)
+        hardware.assert_called_once()
+        self.assertEqual(grader.call_count, 4)
+        self.assertIn(call("Thinking", lang="en"), robot.say.call_args_list)
+        self.assertIn(call("Sleepy", lang="en"), robot.say.call_args_list)
+        self.assertEqual(robot.return_to_neutral.call_count, 2)
+        self.assertEqual(robot.method_calls[-5:], [
+            call.return_to_neutral(), call.set_expression("IDLE"),
+            call.say("手を下ろしてね。さん、に、いち。", lang="ja"), call.run(seconds=4), call.disconnect(),
+        ])
+
     def test_live_waiting_prompts_respect_cooldown_and_vary(self):
         robot_context = MagicMock()
         robot = robot_context.__enter__.return_value
@@ -359,6 +435,7 @@ class AppTests(unittest.TestCase):
         grader = Mock(side_effect=[Assessment("waiting")] * 4 + [Assessment("unclear")])
         with patch.dict("sys.modules", {"palmimo_sdk": sdk}):
             with patch("main.AttemptRecorder") as recorder:
+                recorder.return_value.capture.side_effect = empty_capture
                 with patch("main.time.monotonic", side_effect=[0.0, 3.0, 3.0, 6.0, 22.9, 23.0, 23.0]):
                     with patch("main.choice", side_effect=lambda options: options[0]):
                         main.practise(3.0, grader, AUTO)

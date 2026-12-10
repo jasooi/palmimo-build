@@ -32,8 +32,8 @@ LESSONS = {
         "Thinking",
         "人差し指をこめかみにあててね。",
         {
-            "index_finger": "An extended index finger forms the pointing handshape.",
-            "temple_contact": "The index fingertip reaches and touches the temple at the side of the forehead.",
+            "index_finger": "One index finger points toward the signer's own temple. Either hand and a slightly bent index finger count.",
+            "temple_contact": "The fingertip is held at or immediately beside the temple, on the outer side of the forehead above/beside the outer eyebrow. A clearly visible held pose counts even if the approach or exact skin contact is hidden by the camera angle.",
         },
         "THINKING",
         "look",
