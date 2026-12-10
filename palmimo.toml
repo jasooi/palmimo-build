@@ -1,0 +1,23 @@
+schema = 1
+name = "jsl-omedetou"
+description = "レッスンカードの6つの手話を練習します。合図の後、顔と手がカメラに入るように手話を見せてください。"
+command = ["python", "main.py", "--lesson", "{lesson}", "--seconds", "{capture_seconds}"]
+devices = ["camera", "audio", "motor_display"]
+
+[params.lesson]
+type = "enum"
+default = "auto"
+choices = ["auto", "おめでとう", "考える", "うれしい", "悲しい", "怒る", "眠い"]
+description = "練習する手話を選んでください。auto は6つの手話から自動で判定します。"
+
+[params.capture_seconds]
+type = "float"
+default = 3.0
+min = 2.0
+max = 6.0
+description = "合図の後に撮影する秒数"
+
+[env.OPENAI_API_KEY]
+required = true
+description = "手話の判定に使う OpenAI API キー。撮影した画像は OpenAI に送信されます。"
+help_url = "https://platform.openai.com/api-keys"

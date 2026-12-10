@@ -1,0 +1,278 @@
+import io
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call, patch
+
+import main
+from lessons import AUTO, DEFAULT_LESSON, LESSONS
+from sign_recognition import Assessment, AttemptRecorder, Frame, assess, request_checks
+
+CHECKS = tuple(LESSONS[DEFAULT_LESSON].checks)
+
+
+def all_checks(sign, value):
+    return dict.fromkeys(LESSONS[sign].checks, value)
+
+
+class CaptureTests(unittest.TestCase):
+    def test_capture_reuses_one_callback_and_ignores_frames_outside_each_window(self):
+        class Camera:
+            def add_consumer(self, callback):
+                self.registrations += 1
+                self.callback = callback
+
+            registrations = 0
+
+        camera = Camera()
+        recorder = AttemptRecorder(camera)
+
+        def deliver_first_window(seconds):
+            for timestamp in (9.9, 10.0, 10.01, 11.0, 12.9, 13.0):
+                camera.callback(timestamp, timestamp)
+
+        with patch("sign_recognition.time.monotonic", side_effect=[10.0, 10.0, 20.0, 20.0]):
+            with patch("sign_recognition.time.sleep", side_effect=deliver_first_window):
+                frames = recorder.capture(3.0)
+            camera.callback("while grading", 19.0)
+            with patch("sign_recognition.time.sleep", side_effect=lambda _: camera.callback("next sign", 21.0)):
+                next_frames = recorder.capture(3.0)
+
+        self.assertEqual(camera.registrations, 1)
+        self.assertEqual([frame.image for frame in frames], [10.0, 11.0, 12.9])
+        self.assertAlmostEqual(frames[-1].seconds, 2.9)
+        self.assertEqual(next_frames, [Frame(1.0, "next sign")])
+
+
+class AssessmentTests(unittest.TestCase):
+    def test_incomplete_camera_attempt_returns_unclear_without_calling_model(self):
+        with patch("sign_recognition.request_checks") as request:
+            result = assess([Frame(0.0, None)], api_key="test", model="test", reference=[])
+        self.assertEqual(result, Assessment("unclear"))
+        request.assert_not_called()
+
+    def test_match_retry_and_unclear_are_separate_outcomes(self):
+        frames = [Frame(i / 2, None) for i in range(4)]
+        for rise, opening, expected in (
+            ("present", "present", "match"),
+            ("absent", "absent", "retry"),
+            ("present", "unclear", "unclear"),
+        ):
+            with self.subTest(expected=expected):
+                checks = {DEFAULT_LESSON: dict(zip(CHECKS, ("present", rise, opening)))}
+                with patch("sign_recognition.image_inputs", return_value=[]):
+                    with patch("sign_recognition.request_checks", return_value=("gesture", checks)):
+                        self.assertEqual(
+                            assess(frames, api_key="test", model="test", reference=[]),
+                            Assessment(expected, checks, DEFAULT_LESSON if expected == "match" else None),
+                        )
+
+    def test_idle_and_obstructed_views_have_different_verdicts(self):
+        frames = [Frame(i / 2, None) for i in range(4)]
+        checks = {DEFAULT_LESSON: all_checks(DEFAULT_LESSON, "unclear")}
+        for activity, verdict in (("no_gesture", "waiting"), ("unclear", "unclear")):
+            with self.subTest(activity=activity):
+                with patch("sign_recognition.image_inputs", return_value=[]):
+                    with patch("sign_recognition.request_checks", return_value=(activity, checks)):
+                        self.assertEqual(
+                            assess(frames, api_key="test", model="test", reference=[]),
+                            Assessment(verdict, checks),
+                        )
+
+    def test_auto_only_recognizes_one_supported_and_unambiguous_sign(self):
+        frames = [Frame(i / 2, None) for i in range(4)]
+        for happy, sad, expected, sign in (
+            ("present", "absent", "match", "うれしい"),
+            ("present", "present", "unclear", None),
+            ("present", "unclear", "unclear", None),
+            ("absent", "absent", "retry", None),
+        ):
+            with self.subTest(happy=happy, sad=sad):
+                checks = {word: all_checks(word, "absent") for word in LESSONS}
+                checks["うれしい"] = all_checks("うれしい", happy)
+                checks["悲しい"] = all_checks("悲しい", sad)
+                with patch("sign_recognition.image_inputs", return_value=[]):
+                    with patch("sign_recognition.request_checks", return_value=("gesture", checks)) as request:
+                        result = assess(frames, api_key="test", model="test", reference=[], lesson=AUTO)
+                self.assertEqual(set(request.call_args.kwargs["candidates"]), set(LESSONS))
+                self.assertEqual(result, Assessment(expected, checks, sign))
+
+    def test_api_request_uses_images_and_checks_schema(self):
+        checks = {DEFAULT_LESSON: all_checks(DEFAULT_LESSON, "present")}
+        output = json.dumps({"activity": "gesture", "checks": checks})
+        candidates = {DEFAULT_LESSON: LESSONS[DEFAULT_LESSON]}
+        reply = {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": output}]}],
+        }
+        images = [{"type": "input_image", "image_url": "data:image/jpeg;base64,aW1hZ2U=", "detail": "high"}]
+        with patch("sign_recognition.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())) as urlopen:
+            self.assertEqual(
+                request_checks(images, candidates=candidates, api_key="test", model="test"),
+                ("gesture", checks),
+            )
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertFalse(payload["store"])
+        self.assertEqual(payload["input"][0]["content"], images)
+        response_schema = payload["text"]["format"]["schema"]
+        self.assertEqual(response_schema["required"], ["activity", "checks"])
+        schema = response_schema["properties"]["checks"]
+        self.assertEqual(schema["required"], [DEFAULT_LESSON])
+        self.assertEqual(schema["properties"][DEFAULT_LESSON]["required"], list(CHECKS))
+
+    def test_api_cannot_return_an_unsupported_sign(self):
+        output = json.dumps({"activity": "gesture", "checks": {"other": {}}})
+        reply = {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": output}]}],
+        }
+        with patch("sign_recognition.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+            with self.assertRaisesRegex(RuntimeError, "unexpected assessment fields"):
+                request_checks([], candidates=LESSONS, api_key="test", model="test")
+
+    def test_model_refusal_is_a_service_error(self):
+        reply = {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "example"}]}],
+        }
+        with patch("sign_recognition.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+            with self.assertRaisesRegex(RuntimeError, "did not return an assessment"):
+                request_checks([], candidates=LESSONS, api_key="test", model="test")
+
+
+class AppTests(unittest.TestCase):
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    def test_clip_mode_sends_ordered_samples_and_checks_expected_result(self):
+        image = SimpleNamespace(shape=(480, 640, 3))
+        capture = Mock()
+        capture.get.side_effect = lambda prop: {1: 15, 2: 30}[prop]
+        capture.retrieve.return_value = (True, image)
+        jpeg = Mock()
+        jpeg.tobytes.return_value = b"jpeg"
+        cv2 = SimpleNamespace(
+            VideoCapture=Mock(return_value=capture), CAP_PROP_FPS=1, CAP_PROP_FRAME_COUNT=2,
+            IMWRITE_JPEG_QUALITY=3, imencode=Mock(return_value=(True, jpeg)),
+        )
+        checks = {sign: all_checks(sign, "absent") for sign in LESSONS}
+        checks["考える"] = all_checks("考える", "present")
+        with TemporaryDirectory() as directory:
+            clip = Path(directory) / "clip.mp4"
+            clip.touch()
+            with patch.dict("sys.modules", {"cv2": cv2}):
+                with patch("sign_recognition.request_checks", return_value=("gesture", checks)) as request:
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(main.main([
+                            "--lesson", "auto", "--video", str(clip), "--expect", "match", "--expect-sign", "考える",
+                        ]), 0)
+
+        content = request.call_args.args[0]
+        self.assertEqual(len([item for item in content if item["type"] == "input_image"]), 16)
+        self.assertEqual(content[1]["text"], "Learner attempt at 0.00s")
+        self.assertEqual(content[-2]["text"], "Learner attempt at 1.93s")
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["sign"], "考える")
+        self.assertTrue(result["reply"].startswith("Thinking "))
+        capture.release.assert_called_once()
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch("main.assess", return_value=Assessment("retry"))
+    @patch("main.read_video", return_value=[])
+    def test_recorded_attempt_reports_message_and_failed_expectation(self, _read, _assess):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(io.StringIO()), self.assertLogs("palmimo_jsl"):
+            status = main.main(["--video", "clip.mp4", "--expect", "match"])
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(output.getvalue())["reply"], main.FEEDBACK["retry"][0])
+
+    def test_live_attempt_speaks_result_and_waits_for_playback(self):
+        handle = Mock(error=None)
+        robot_context = MagicMock()
+        robot = robot_context.__enter__.return_value
+        robot.say.return_value = handle
+        sdk = SimpleNamespace(
+            DynamixelDriver=Mock(), FaceDisplay=Mock(), HeadCamera=Mock(),
+            Palmimo=Mock(return_value=robot_context), Speaker=Mock(), SpeakerConfig=Mock(),
+        )
+        with patch.dict("sys.modules", {"palmimo_sdk": sdk}):
+            with patch("main.AttemptRecorder") as recorder:
+                recorder.return_value.capture.return_value = []
+                with patch("main.choice", side_effect=lambda options: options[0]):
+                    main.practise(3.0, Mock(return_value=Assessment("match", sign=DEFAULT_LESSON)))
+        self.assertEqual(robot.say.call_args_list[-2:], [
+            call("Congratulations!", lang="en"), call("できたね！", lang="ja"),
+        ])
+        self.assertEqual(handle.join.call_count, 5)
+        robot.wave_both.assert_called_once()
+        robot.run.assert_called_once_with(seconds=3.0)
+        robot_context.__exit__.assert_called_once()
+
+    def test_all_six_reactions_use_the_card_face_and_requested_motion(self):
+        expected = (
+            ("おめでとう", "Congratulations!", "EXCITED", "wave_both"),
+            ("考える", "Thinking", "THINKING", "look"),
+            ("うれしい", "Happy", "HAPPY", "perform_dance"),
+            ("悲しい", "Sad", "SAD", "look"),
+            ("怒る", "Angry", "ANGRY", "head_shake"),
+            ("眠い", "Sleepy", "SLEEPY", "look"),
+        )
+        look_poses = set()
+        for sign, english, expression, motion in expected:
+            with self.subTest(sign=sign):
+                robot = Mock()
+                robot.say.return_value.error = None
+                main.give_feedback(robot, Assessment("match", sign=sign))
+                self.assertEqual(robot.say.call_args_list[0], call(english, lang="en"))
+                self.assertIn(robot.say.call_args_list[1], [call(praise, lang="ja") for praise in main.FEEDBACK["match"]])
+                self.assertEqual([call.args for call in robot.set_expression.call_args_list],
+                                 [(expression,), ("IDLE",)])
+                getattr(robot, motion).assert_called_once()
+                if motion == "look":
+                    look_poses.add(tuple(robot.look.call_args.kwargs.values()))
+                    robot.look_center.assert_called_once()
+                    self.assertEqual(robot.run.call_count, 2)
+                elif motion == "perform_dance":
+                    robot.run.assert_not_called()
+                else:
+                    robot.run.assert_called_once_with(seconds=3.0)
+                    robot.stop.assert_called_once()
+        self.assertEqual(len(look_poses), 3)
+
+    def test_mismatch_and_unclear_do_not_trigger_a_motion_or_expression(self):
+        for verdict in ("retry", "unclear", "waiting"):
+            with self.subTest(verdict=verdict):
+                robot = Mock()
+                robot.say.return_value.error = None
+                main.give_feedback(robot, Assessment(verdict))
+                self.assertEqual(robot.say.call_count, 1)
+                self.assertIn(robot.say.call_args, [call(line, lang="ja") for line in main.FEEDBACK[verdict]])
+                robot.set_expression.assert_not_called()
+                robot.run.assert_not_called()
+                robot.perform_dance.assert_not_called()
+
+    def test_live_waiting_prompts_respect_cooldown_and_vary(self):
+        robot_context = MagicMock()
+        robot = robot_context.__enter__.return_value
+        robot.say.return_value.error = None
+        sdk = SimpleNamespace(
+            DynamixelDriver=Mock(), FaceDisplay=Mock(), HeadCamera=Mock(),
+            Palmimo=Mock(return_value=robot_context), Speaker=Mock(), SpeakerConfig=Mock(),
+        )
+        grader = Mock(side_effect=[Assessment("waiting")] * 4 + [Assessment("unclear")])
+        with patch.dict("sys.modules", {"palmimo_sdk": sdk}):
+            with patch("main.AttemptRecorder") as recorder:
+                with patch("main.time.monotonic", side_effect=[0.0, 3.0, 3.0, 6.0, 22.9, 23.0, 23.0]):
+                    with patch("main.choice", side_effect=lambda options: options[0]):
+                        main.practise(3.0, grader, AUTO)
+
+        self.assertEqual(recorder.call_count, 1)
+        self.assertEqual(recorder.return_value.capture.call_count, 5)
+        self.assertEqual(robot.say.call_args_list[3:], [
+            call("次は何かな？", lang="ja"), call("見せて！", lang="ja"), call("おしい！", lang="ja"),
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()
