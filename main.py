@@ -1,12 +1,15 @@
 """Run one sign-language attempt on Palmimo or grade a recorded clip."""
 
 import argparse
+import faulthandler
 import json
 import logging
 import os
 import sys
 import time
-from functools import partial
+from contextlib import ExitStack, contextmanager
+from functools import partial, wraps
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from random import choice
 
@@ -23,15 +26,53 @@ FEEDBACK = {
     "waiting": ("次は何かな？", "見せて！", "準備いい？"),
 }
 WAIT_PROMPT_INTERVAL_SECONDS = 20.0
+STACK_DUMP_SECONDS = 10
+
+
+@contextmanager
+def diagnostic_step(label, *, watch=False):
+    """Time an operation. Watched steps run on the main thread and must not nest."""
+    start = time.perf_counter()
+    LOGGER.info("Starting %s", label)
+    armed = False
+    if watch:
+        try:
+            faulthandler.dump_traceback_later(STACK_DUMP_SECONDS, file=sys.stderr)
+            armed = True
+        except (OSError, ValueError, RuntimeError) as exc:
+            LOGGER.warning("Could not schedule a stack dump for %s: %s", label, exc)
+    try:
+        yield
+    except BaseException:
+        LOGGER.exception("Failed during %s after %.2fs", label, time.perf_counter() - start)
+        raise
+    else:
+        LOGGER.info("Completed %s in %.2fs", label, time.perf_counter() - start)
+    finally:
+        if armed:
+            faulthandler.cancel_dump_traceback_later()
+
+
+def trace_method(device, method_name, label, *, watch=False):
+    """Log calls made by the SDK itself, including rollback, on this instance."""
+    method = getattr(device, method_name)
+
+    @wraps(method)
+    def traced(*args, **kwargs):
+        with diagnostic_step(label, watch=watch):
+            return method(*args, **kwargs)
+
+    setattr(device, method_name, traced)
 
 
 def speak(robot, text, lang="ja"):
-    handle = robot.say(text, lang=lang)
-    if handle is None:
-        raise RuntimeError("Palmimo has no speaker attached.")
-    handle.join()
-    if handle.error is not None:
-        raise RuntimeError(f"Palmimo could not play the {lang} speech.") from handle.error
+    with diagnostic_step(f"speech synthesis and playback (language={lang})", watch=True):
+        handle = robot.say(text, lang=lang)
+        if handle is None:
+            raise RuntimeError("Palmimo has no speaker attached.")
+        handle.join()
+        if handle.error is not None:
+            raise RuntimeError(f"Palmimo could not play the {lang} speech.") from handle.error
 
 
 def play_motion(robot, lesson: Lesson):
@@ -88,21 +129,50 @@ def give_feedback(robot, result, previous=None):
         robot.set_expression("IDLE")
 
 
-def practise(seconds, grader, selected_lesson=DEFAULT_LESSON):
+def open_hardware(resources):
     LOGGER.info("Loading Palmimo SDK")
     from palmimo_sdk import DynamixelDriver, FaceDisplay, HeadCamera, OpenAiEngine, Palmimo, Speaker, SpeakerConfig
 
-    LOGGER.info("Using OpenAI text-to-speech with %s", OPENAI_KEY_ENV)
-    LOGGER.info("Connecting to Palmimo hardware (motors, face display, camera, speaker)")
+    try:
+        sdk_version = version("palmimo-sdk")
+    except PackageNotFoundError:
+        sdk_version = "unknown"
+    LOGGER.info("Palmimo SDK %s, OpenAI speech configured via %s", sdk_version, OPENAI_KEY_ENV)
+    LOGGER.info("Creating head camera")
     camera = HeadCamera()
+    trace_method(camera, "open", "camera open")
+    trace_method(camera, "start_drain", "camera frame reader startup")
+    trace_method(camera, "close", "camera close")
+    LOGGER.info("Creating OpenAI speaker")
     speaker = Speaker(
         SpeakerConfig(lang="ja", device_name_hint="ReSpeaker"),
         engine=OpenAiEngine(api_key_env=OPENAI_KEY_ENV),
     )
-    with Palmimo(driver=DynamixelDriver(), display=FaceDisplay(), camera=camera, speaker=speaker) as robot:
-        LOGGER.info("Hardware connected. Waiting for the first camera frame")
-        if camera.latest(timeout=5.0) is None:
-            raise RuntimeError("Palmimo's camera did not produce a frame.")
+    trace_method(speaker, "open", "speaker open")
+    trace_method(speaker, "close", "speaker close")
+    LOGGER.info("Creating servo bus driver")
+    driver = DynamixelDriver()
+    trace_method(driver, "connect", "servo bus connection")
+    trace_method(driver, "disconnect", "servo bus disconnect")
+    LOGGER.info("Creating face display")
+    display = FaceDisplay()
+    trace_method(display, "connect", "face display connection")
+    trace_method(display, "wake", "face display wake")
+    trace_method(display, "disconnect", "face display disconnect")
+    LOGGER.info("Creating Palmimo controller")
+    robot = Palmimo(driver=driver, display=display, camera=camera, speaker=speaker)
+    trace_method(robot, "wake", "robot wake")
+    trace_method(robot, "disconnect", "robot shutdown", watch=True)
+    return resources.enter_context(robot), camera
+
+
+def practise(seconds, grader, selected_lesson=DEFAULT_LESSON):
+    with ExitStack() as resources:
+        with diagnostic_step("Palmimo SDK and hardware startup", watch=True):
+            robot, camera = open_hardware(resources)
+        with diagnostic_step("first camera frame", watch=True):
+            if camera.latest(timeout=5.0) is None:
+                raise RuntimeError("Palmimo's camera did not produce a frame.")
         LOGGER.info("Camera ready. Playing lesson instructions")
         disclosure = "この音声はAIが生成しています。"
         if selected_lesson == AUTO:
@@ -149,8 +219,8 @@ def main(argv=None):
     parser.add_argument("--model", default=os.getenv("PALMIMO_VISION_MODEL") or "gpt-5.4-mini")
     args = parser.parse_args(argv)
     LOGGER.info(
-        "Starting Palmimo JSL (Python %s, %s, lesson=%s, model=%s)",
-        sys.version.split()[0], "recorded video" if args.video else "live camera",
+        "Starting Palmimo JSL (PID %d, Python %s, %s, lesson=%s, model=%s)",
+        os.getpid(), sys.version.split()[0], "recorded video" if args.video else "live camera",
         args.lesson, args.model,
     )
     if not 2.0 <= args.seconds <= 6.0:

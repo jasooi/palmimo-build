@@ -65,9 +65,33 @@ announced a [January 6, 2027 shutdown for that endpoint's TTS models](https://de
 ## Troubleshooting
 
 In Palmimo Portal, open the app's **Logs** and select the latest launch.
-Look for `Starting Palmimo JSL` and the last step reported before a traceback.
-The app writes startup, hardware, capture, and OpenAI diagnostics to stderr.
-OpenAI HTTP errors include the request ID when available. If the startup
+Look for `Starting Palmimo JSL` and the process ID. For example, if
+`Completed servo bus connection` is followed by `Starting robot wake`,
+the SDK opened the bus and began the wake motion. Check for the matching
+completion line or a `Failed during robot wake` traceback. An exception
+in a traced device call is printed before the SDK starts its cleanup.
+
+During hardware startup, the first camera frame, each spoken line, and
+robot shutdown, a step taking over 10 seconds prints one `Timeout` stack
+dump to stderr. The timer only takes a snapshot. The operation can still
+finish. For a stall, include the full dump and any lines that follow it.
+`Servo incidents will be written to ...` announces where the SDK will
+save servo incident files.
+
+If the log simply ends, check the service result on the robot before
+starting the app again. For this installation, run:
+
+```sh
+unit=palmimo-app@jasooi.jsl-omedetou.service
+systemctl show "$unit" -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus
+journalctl -u "$unit" -b -n 200 --no-pager
+```
+
+A service result such as `signal` or `oom-kill` can explain an abrupt exit
+that left no Python traceback. If you only have Portal access, ask the
+robot operator for these two outputs from the same launch.
+
+OpenAI vision HTTP errors include the request ID when available. If the startup
 line is missing, check the Portal install or update job and whether the log
 panel reports that it cannot read the journal.
 

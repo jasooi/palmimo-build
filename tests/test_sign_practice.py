@@ -1,9 +1,11 @@
 import io
 import json
+import logging
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 from urllib.error import HTTPError
@@ -162,6 +164,56 @@ class AssessmentTests(unittest.TestCase):
 
 
 class AppTests(unittest.TestCase):
+    def test_wake_failure_is_logged_before_sdk_rolls_back(self):
+        class Robot:
+            def __init__(self, driver, **other_devices):
+                self.driver = driver
+
+            def __enter__(self):
+                self.driver.connect()
+                logging.getLogger("palmimo_sdk").info("Servo incidents will be written to <directory>")
+                try:
+                    self.wake()
+                except Exception:
+                    self.driver.disconnect()
+                    raise
+
+            def wake(self):
+                raise RuntimeError("simulated wake failure")
+
+            def disconnect(self):
+                pass
+
+            def __exit__(self, *exc):
+                self.disconnect()
+
+        sdk = SimpleNamespace(Palmimo=Robot, DynamixelDriver=Mock(), FaceDisplay=Mock(),
+                              HeadCamera=Mock(), OpenAiEngine=Mock(), Speaker=Mock(), SpeakerConfig=Mock())
+        with patch.dict("sys.modules", palmimo_sdk=sdk), patch.dict("os.environ", OPENAI_API_KEY="dummy"):
+            with self.assertLogs(level="INFO") as logs:
+                self.assertEqual(main.main([]), 1)
+        transcript = "\n".join(logs.output)
+        checkpoints = ("Completed servo bus connection", "Servo incidents will be written",
+                       "Starting robot wake", "Failed during robot wake", "RuntimeError: simulated wake failure",
+                       "Starting servo bus disconnect")
+        positions = [transcript.index(checkpoint) for checkpoint in checkpoints]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("Completed robot wake", transcript)
+        self.assertNotIn("Starting first camera frame", transcript)
+
+    def test_stalled_step_emits_stack_and_can_still_finish(self):
+        with TemporaryFile(mode="w+b") as journal, patch.object(main, "STACK_DUMP_SECONDS", 0.02):
+            with patch.object(main.sys, "stderr", journal), self.assertLogs("palmimo_jsl") as logs:
+                with main.diagnostic_step("simulated SDK startup", watch=True):
+                    deadline = time.monotonic() + 3
+                    while journal.tell() == 0 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+            journal.seek(0)
+            dump = journal.read().decode()
+        self.assertIn("Timeout", dump)
+        self.assertIn("test_stalled_step_emits_stack_and_can_still_finish", dump)
+        self.assertIn("Completed simulated SDK startup", logs.output[-1])
+
     @patch.dict("os.environ", {"OPENAI_API_KEY": ""})
     def test_missing_api_key_reports_startup_error(self):
         with self.assertLogs("palmimo_jsl", level="INFO") as logs:
