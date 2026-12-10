@@ -30,7 +30,8 @@ describes the motion calls and neck controls.
 
 1. Install the repository in Palmimo Portal. The app ID remains
    `jsl-omedetou` so the new lessons can update the existing app.
-2. Set `OPENAI_API_KEY` in the app's environment settings.
+2. Set `OPENAI_API_KEY` in the app's environment settings. The same key
+   authorizes gesture grading and speech synthesis.
 3. Leave the lesson on `auto` to choose any of the six signs yourself. Select
    a specific word for guided practice. Wait for the countdown and perform
    one sign with your face and hands in frame.
@@ -56,8 +57,19 @@ The app samples up to 16 timestamped frames per capture window. It sends the
 ordered images to OpenAI's Responses API, requests `store: false`, and keeps
 live frames in memory. Use it with people who agree to have their images sent
 to OpenAI. The app uses the camera, speaker, face display, and motors.
-Palmimo speaks the sign name and praise using the SDK's English and Japanese
-Piper voices. Each voice may download when first used.
+Palmimo uses the SDK's OpenAI speech engine for all spoken lines, including
+English sign names and Japanese praise. The text of each utterance is sent
+to OpenAI. The SDK's current engine uses `gpt-4o-mini-tts`; OpenAI has
+announced a [January 6, 2027 shutdown for that endpoint's TTS models](https://developers.openai.com/api/docs/guides/text-to-speech).
+
+## Troubleshooting
+
+In Palmimo Portal, open the app's **Logs** and select the latest launch.
+Look for `Starting Palmimo JSL` and the last step reported before a traceback.
+The app writes startup, hardware, capture, and OpenAI diagnostics to stderr.
+OpenAI HTTP errors include the request ID when available. If the startup
+line is missing, check the Portal install or update job and whether the log
+panel reports that it cannot read the journal.
 
 ## Check recorded attempts
 

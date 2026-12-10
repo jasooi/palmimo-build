@@ -2,7 +2,9 @@
 
 import base64
 import json
+import logging
 import math
+import re
 import time
 from dataclasses import dataclass
 from threading import Lock
@@ -11,6 +13,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from lessons import AUTO, DEFAULT_LESSON, LESSONS, Lesson
+
+LOGGER = logging.getLogger("palmimo_jsl.vision")
 
 MAX_FRAMES = 16
 MIN_FRAMES = 4
@@ -143,6 +147,30 @@ def image_inputs(label: str, frames: list[Frame]) -> list[dict[str, str]]:
     return content
 
 
+def http_error_summary(error: HTTPError) -> str:
+    """Report provider diagnostics without logging the request or error body."""
+    details = [f"HTTP {error.code}"]
+    request_id = error.headers.get("x-request-id") if error.headers else None
+    provider_error = {}
+    with error:
+        if error.fp is not None:
+            try:
+                body = json.loads(error.read(16_384))
+            except (OSError, ValueError):
+                body = None
+            if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                provider_error = body["error"]
+    for field, value in (
+        ("code", provider_error.get("code")),
+        ("type", provider_error.get("type")),
+        ("param", provider_error.get("param")),
+        ("request_id", request_id),
+    ):
+        if isinstance(value, str) and re.fullmatch(r"(?!sk-)[a-zA-Z0-9_.\[\]-]{1,120}", value):
+            details.append(f"{field}={value}")
+    return ", ".join(details)
+
+
 def request_checks(
     content: list[dict[str, str]], *, candidates: dict[str, Lesson], api_key: str, model: str
 ) -> tuple[str, dict[str, dict[str, str]]]:
@@ -193,11 +221,12 @@ def request_checks(
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         method="POST",
     )
+    LOGGER.info("Sending vision request to OpenAI")
     try:
         with urlopen(request, timeout=30) as response:
             result = json.load(response)
     except HTTPError as error:
-        raise RuntimeError(f"OpenAI rejected the vision request (HTTP {error.code}).") from error
+        raise RuntimeError(f"OpenAI rejected the vision request ({http_error_summary(error)}).") from error
     except (URLError, TimeoutError, OSError) as error:
         raise RuntimeError("Could not reach OpenAI to assess the attempt.") from error
     except ValueError as error:
@@ -239,7 +268,9 @@ def assess(
     if lesson == AUTO and reference:
         raise ValueError("An instructor reference requires a selected lesson.")
     if len(frames) < MIN_FRAMES:
+        LOGGER.warning("Only %d frames captured. At least %d are needed for assessment", len(frames), MIN_FRAMES)
         return Assessment("unclear")
+    LOGGER.info("Preparing %d attempt frames and %d reference frames", len(frames), len(reference))
     content = image_inputs("Instructor reference", reference) if reference else []
     content.extend(image_inputs("Learner attempt", frames))
     activity, checks = request_checks(content, candidates=candidates, api_key=api_key, model=model)

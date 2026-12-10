@@ -1,7 +1,7 @@
 schema = 1
 name = "jsl-omedetou"
 description = "レッスンカードの6つの手話を練習します。合図の後、顔と手がカメラに入るように手話を見せてください。"
-command = ["python", "main.py", "--lesson", "{lesson}", "--seconds", "{capture_seconds}"]
+command = ["python", "-u", "-X", "faulthandler", "main.py", "--lesson", "{lesson}", "--seconds", "{capture_seconds}"]
 devices = ["camera", "audio", "motor_display"]
 
 [params.lesson]
@@ -19,5 +19,5 @@ description = "合図の後に撮影する秒数"
 
 [env.OPENAI_API_KEY]
 required = true
-description = "手話の判定に使う OpenAI API キー。撮影した画像は OpenAI に送信されます。"
+description = "手話の判定と音声の生成に使う OpenAI API キー。撮影した画像と読み上げる文章は OpenAI に送信されます。"
 help_url = "https://platform.openai.com/api-keys"

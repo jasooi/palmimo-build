@@ -3,7 +3,7 @@ name = "palmimo-jsl-omedetou"
 version = "0.1.0"
 description = "Six Japanese Sign Language practice gestures for Palmimo"
 requires-python = ">=3.12"
-dependencies = ["palmimo-sdk[face,hardware,vision,speech]>=0.1.5,<0.2"]
+dependencies = ["palmimo-sdk[face,hardware,vision]>=0.1.5,<0.2"]
 
 [tool.uv]
 package = false

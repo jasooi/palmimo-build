@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 import time
 from functools import partial
 from pathlib import Path
@@ -13,6 +14,7 @@ from lessons import AUTO, DEFAULT_LESSON, LESSONS, Lesson
 from sign_recognition import AttemptRecorder, assess, read_video
 
 LOGGER = logging.getLogger("palmimo_jsl")
+OPENAI_KEY_ENV = "OPENAI_API_KEY"
 
 FEEDBACK = {
     "match": ("できたね！", "やったね！", "すごいね！"),
@@ -78,30 +80,43 @@ def give_feedback(robot, result, previous=None):
     robot.set_expression(lesson.expression)
     try:
         for reply, lang in lines:
+            LOGGER.info("Playing match feedback (language=%s)", lang)
             speak(robot, reply, lang=lang)
+        LOGGER.info("Running %s motion for %s", lesson.motion, result.sign)
         play_motion(robot, lesson)
     finally:
         robot.set_expression("IDLE")
 
 
 def practise(seconds, grader, selected_lesson=DEFAULT_LESSON):
-    from palmimo_sdk import DynamixelDriver, FaceDisplay, HeadCamera, Palmimo, Speaker, SpeakerConfig
+    LOGGER.info("Loading Palmimo SDK")
+    from palmimo_sdk import DynamixelDriver, FaceDisplay, HeadCamera, OpenAiEngine, Palmimo, Speaker, SpeakerConfig
 
+    LOGGER.info("Using OpenAI text-to-speech with %s", OPENAI_KEY_ENV)
+    LOGGER.info("Connecting to Palmimo hardware (motors, face display, camera, speaker)")
     camera = HeadCamera()
-    speaker = Speaker(SpeakerConfig(lang="ja", device_name_hint="ReSpeaker"))
+    speaker = Speaker(
+        SpeakerConfig(lang="ja", device_name_hint="ReSpeaker"),
+        engine=OpenAiEngine(api_key_env=OPENAI_KEY_ENV),
+    )
     with Palmimo(driver=DynamixelDriver(), display=FaceDisplay(), camera=camera, speaker=speaker) as robot:
+        LOGGER.info("Hardware connected. Waiting for the first camera frame")
         if camera.latest(timeout=5.0) is None:
             raise RuntimeError("Palmimo's camera did not produce a frame.")
+        LOGGER.info("Camera ready. Playing lesson instructions")
+        disclosure = "この音声はAIが生成しています。"
         if selected_lesson == AUTO:
-            speak(robot, "練習した六つの手話から、一つ選んで見せてね。")
+            intro = "練習した六つの手話から、一つ選んで見せてね。"
         else:
-            speak(robot, f"「{selected_lesson}」の手話を練習しましょう。{LESSONS[selected_lesson].instruction}")
+            intro = f"「{selected_lesson}」の手話を練習しましょう。{LESSONS[selected_lesson].instruction}"
+        speak(robot, disclosure + intro)
         speak(robot, "顔と手がカメラに入るようにしてね。合図のあとに見せてね。")
         speak(robot, "さん、に、いち。")
         recorder = AttemptRecorder(camera)
         next_prompt_at = time.monotonic()
         previous_prompt = None
         while True:
+            LOGGER.info("Capturing a %.1f-second attempt", seconds)
             frames = recorder.capture(seconds)
             try:
                 result = grader(frames)
@@ -118,6 +133,11 @@ def practise(seconds, grader, selected_lesson=DEFAULT_LESSON):
 
 
 def main(argv=None):
+    logging.basicConfig(
+        level=logging.INFO,
+        stream=sys.stderr,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     parser = argparse.ArgumentParser(description="Practise or recognize six JSL lesson gestures.")
     parser.add_argument("--lesson", choices=(AUTO, *LESSONS), default=DEFAULT_LESSON,
                         help="Practice a selected sign or use auto to recognize any of the six.")
@@ -128,34 +148,42 @@ def main(argv=None):
     parser.add_argument("--expect-sign", choices=LESSONS, help="With --video, fail if the recognized sign differs.")
     parser.add_argument("--model", default=os.getenv("PALMIMO_VISION_MODEL") or "gpt-5.4-mini")
     args = parser.parse_args(argv)
+    LOGGER.info(
+        "Starting Palmimo JSL (Python %s, %s, lesson=%s, model=%s)",
+        sys.version.split()[0], "recorded video" if args.video else "live camera",
+        args.lesson, args.model,
+    )
     if not 2.0 <= args.seconds <= 6.0:
         parser.error("--seconds must be between 2 and 6.")
     if (args.expect or args.expect_sign) and args.video is None:
         parser.error("--expect and --expect-sign require --video.")
     if args.lesson == AUTO and args.reference:
         parser.error("--reference requires a specific --lesson.")
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    api_key = os.getenv(OPENAI_KEY_ENV, "").strip()
     if not api_key:
-        parser.error("Set OPENAI_API_KEY in Portal or in your shell.")
+        LOGGER.error("%s is missing. Set it in Portal or in your shell.", OPENAI_KEY_ENV)
+        return 2
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
+        if args.reference:
+            LOGGER.info("Reading instructor reference video")
         reference = read_video(args.reference) if args.reference else []
         grader = partial(assess, api_key=api_key, model=args.model, reference=reference, lesson=args.lesson)
         if args.video is None:
+            os.environ[OPENAI_KEY_ENV] = api_key
             practise(args.seconds, grader, args.lesson)
             return 0
+        LOGGER.info("Reading recorded attempt")
         result = grader(read_video(args.video))
         reply = " ".join(line for line, _ in feedback_lines(result))
-    except (ImportError, OSError, RuntimeError) as error:
-        LOGGER.error("%s", error)
+        checks = result.checks
+        if checks is not None and args.lesson != AUTO:
+            checks = checks[args.lesson]
+        output = {"verdict": result.verdict, "sign": result.sign, "checks": checks, "reply": reply}
+        print(json.dumps(output, ensure_ascii=False))
+    except Exception:
+        LOGGER.exception("Palmimo JSL failed")
         return 1
-
-    checks = result.checks
-    if checks is not None and args.lesson != AUTO:
-        checks = checks[args.lesson]
-    output = {"verdict": result.verdict, "sign": result.sign, "checks": checks, "reply": reply}
-    print(json.dumps(output, ensure_ascii=False))
     if args.expect and result.verdict != args.expect:
         LOGGER.error("Expected %s, got %s.", args.expect, result.verdict)
         return 1

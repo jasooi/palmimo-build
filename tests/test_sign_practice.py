@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
+from urllib.error import HTTPError
 
 import main
 from lessons import AUTO, DEFAULT_LESSON, LESSONS
@@ -142,8 +143,43 @@ class AssessmentTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "did not return an assessment"):
                 request_checks([], candidates=LESSONS, api_key="test", model="test")
 
+    def test_http_failure_reports_provider_diagnostics_without_exposing_the_body(self):
+        body = io.BytesIO(json.dumps({
+            "error": {"code": "invalid_json_schema", "param": "text.format.schema",
+                      "message": "request contained sk-secret-example and user data"},
+        }).encode())
+        error = HTTPError("https://api.openai.com/v1/responses", 400, "Bad Request",
+                          {"x-request-id": "req_example"}, body)
+        with patch("sign_recognition.urlopen", side_effect=error):
+            with self.assertRaises(RuntimeError) as caught:
+                request_checks([], candidates=LESSONS, api_key="sk-secret-example", model="test")
+        message = str(caught.exception)
+        for detail in ("HTTP 400", "code=invalid_json_schema", "param=text.format.schema", "request_id=req_example"):
+            self.assertIn(detail, message)
+        self.assertNotIn("sk-secret-example", message)
+        self.assertNotIn("user data", message)
+        self.assertTrue(body.closed)
+
 
 class AppTests(unittest.TestCase):
+    @patch.dict("os.environ", {"OPENAI_API_KEY": ""})
+    def test_missing_api_key_reports_startup_error(self):
+        with self.assertLogs("palmimo_jsl", level="INFO") as logs:
+            self.assertEqual(main.main([]), 2)
+        output = "\n".join(logs.output)
+        self.assertIn("Starting Palmimo JSL", output)
+        self.assertIn("OPENAI_API_KEY is missing", output)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch("main.practise", side_effect=ValueError("unexpected camera failure"))
+    def test_unexpected_runtime_error_reports_a_traceback(self, _practise):
+        with self.assertLogs("palmimo_jsl", level="INFO") as logs:
+            self.assertEqual(main.main([]), 1)
+        output = "\n".join(logs.output)
+        self.assertIn("Starting Palmimo JSL", output)
+        self.assertIn("Traceback (most recent call last)", output)
+        self.assertIn("ValueError: unexpected camera failure", output)
+
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     def test_clip_mode_sends_ordered_samples_and_checks_expected_result(self):
         image = SimpleNamespace(shape=(480, 640, 3))
@@ -187,20 +223,28 @@ class AppTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(json.loads(output.getvalue())["reply"], main.FEEDBACK["retry"][0])
 
-    def test_live_attempt_speaks_result_and_waits_for_playback(self):
+    @patch.dict("os.environ", {"OPENAI_API_KEY": " test-portal-key "})
+    @patch("main.assess", return_value=Assessment("match", sign=DEFAULT_LESSON))
+    def test_live_attempt_uses_the_portal_key_for_vision_and_openai_speech(self, assess_attempt):
         handle = Mock(error=None)
         robot_context = MagicMock()
         robot = robot_context.__enter__.return_value
         robot.say.return_value = handle
         sdk = SimpleNamespace(
             DynamixelDriver=Mock(), FaceDisplay=Mock(), HeadCamera=Mock(),
-            Palmimo=Mock(return_value=robot_context), Speaker=Mock(), SpeakerConfig=Mock(),
+            OpenAiEngine=Mock(), Palmimo=Mock(return_value=robot_context), Speaker=Mock(), SpeakerConfig=Mock(),
         )
         with patch.dict("sys.modules", {"palmimo_sdk": sdk}):
             with patch("main.AttemptRecorder") as recorder:
                 recorder.return_value.capture.return_value = []
                 with patch("main.choice", side_effect=lambda options: options[0]):
-                    main.practise(3.0, Mock(return_value=Assessment("match", sign=DEFAULT_LESSON)))
+                    self.assertEqual(main.main(["--model", "test-model"]), 0)
+        sdk.OpenAiEngine.assert_called_once_with(api_key_env="OPENAI_API_KEY")
+        sdk.Speaker.assert_called_once_with(sdk.SpeakerConfig.return_value, engine=sdk.OpenAiEngine.return_value)
+        assess_attempt.assert_called_once_with(
+            [], api_key="test-portal-key", model="test-model", reference=[], lesson=DEFAULT_LESSON,
+        )
+        self.assertIn("この音声はAIが生成しています。", robot.say.call_args_list[0].args[0])
         self.assertEqual(robot.say.call_args_list[-2:], [
             call("Congratulations!", lang="en"), call("できたね！", lang="ja"),
         ])
@@ -258,7 +302,7 @@ class AppTests(unittest.TestCase):
         robot.say.return_value.error = None
         sdk = SimpleNamespace(
             DynamixelDriver=Mock(), FaceDisplay=Mock(), HeadCamera=Mock(),
-            Palmimo=Mock(return_value=robot_context), Speaker=Mock(), SpeakerConfig=Mock(),
+            OpenAiEngine=Mock(), Palmimo=Mock(return_value=robot_context), Speaker=Mock(), SpeakerConfig=Mock(),
         )
         grader = Mock(side_effect=[Assessment("waiting")] * 4 + [Assessment("unclear")])
         with patch.dict("sys.modules", {"palmimo_sdk": sdk}):
